@@ -3,19 +3,20 @@ import { modeloCriar, modeloResponder, temLacunas } from "@/lib/modelo";
 
 export const maxDuration = 60;
 
-// Modelo principal + reservas (troque pelas variáveis de ambiente na Vercel, sem mexer no código)
 const MODELOS = [
   process.env.GEMINI_MODEL || "gemini-3.8-flash",
-  ...(process.env.GEMINI_FALLBACK_MODELS || "gemini-3.5-flash,gemini-3.5-flash-lite")
+  ...(process.env.GEMINI_FALLBACK_MODELS || "gemini-3.6-flash,gemini-3.5-flash-lite")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean),
 ];
 const MAX = 8000;
 const TRANSIENTES = [429, 500, 502, 503, 504];
+const PRAZO = 48000;
+const POR_TENTATIVA = 18000;
 const espera = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function chamar(modelo, prompt) {
+async function chamar(modelo, prompt, limite) {
   const r = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent`,
     {
@@ -24,40 +25,54 @@ async function chamar(modelo, prompt) {
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
         contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.4 },
       }),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(limite),
     }
   );
   const data = await r.json().catch(() => ({}));
   return { status: r.status, ok: r.ok, data };
 }
 
-// Devolve o texto gerado pela IA ou null se todos os modelos falharem
+// Devolve { texto } ou { texto: null, erros }
 async function consultar(prompt) {
+  if (!process.env.GEMINI_API_KEY) return { texto: null, erros: ["GEMINI_API_KEY não encontrada"] };
+
   const inicio = Date.now();
-  for (const modelo of MODELOS) {
-    for (let tentativa = 0; tentativa < 2; tentativa++) {
-      if (Date.now() - inicio > 40000) return null; // margem para o limite da função
+  const descartados = new Set();
+  const erros = [];
+  const registrar = (msg) => {
+    console.error("Gemini", msg);
+    erros.push(msg);
+  };
+
+  for (let rodada = 0; rodada < 2; rodada++) {
+    for (const modelo of MODELOS) {
+      if (descartados.has(modelo)) continue;
+      const restante = PRAZO - (Date.now() - inicio);
+      if (restante < 3000) return { texto: null, erros };
+
       try {
-        const { status, ok, data } = await chamar(modelo, prompt);
+        const { status, ok, data } = await chamar(modelo, prompt, Math.min(POR_TENTATIVA, restante));
         if (ok) {
           const texto = (data.candidates?.[0]?.content?.parts || [])
+            .filter((p) => !p.thought)
             .map((p) => p.text || "")
             .join("")
             .trim();
-          if (texto) return texto;
-          break; // resposta vazia: próximo modelo
+          if (texto) return { texto };
+          registrar(`${modelo}: resposta vazia`);
+          descartados.add(modelo);
+          continue;
         }
-        console.error(`Gemini ${modelo} falhou (${status}):`, data?.error?.message);
-        if (!TRANSIENTES.includes(status)) break; // erro permanente: próximo modelo
+        registrar(`${modelo} (${status}): ${data?.error?.message}`);
+        if (!TRANSIENTES.includes(status)) descartados.add(modelo);
       } catch (e) {
-        console.error(`Gemini ${modelo} erro de rede/tempo:`, e?.message || e);
+        registrar(`${modelo}: ${e?.message || e}`);
       }
-      if (tentativa === 0) await espera(1500);
+      await espera(1000);
     }
   }
-  return null;
+  return { texto: null, erros };
 }
 
 async function tratar(req) {
@@ -81,11 +96,9 @@ async function tratar(req) {
     prompt = `Ação: Criar E-mail\nDestinatário: ${clip(b.destinatario) || "Não informado"}\nAssunto / Tópicos a abordar: ${clip(b.topicos)}`;
   }
 
-  // 1) IA (com nova tentativa e modelos de reserva)
-  const texto = process.env.GEMINI_API_KEY ? await consultar(prompt) : null;
+  const { texto, erros } = await consultar(prompt);
   if (texto) return Response.json({ texto });
 
-  // 2) Plano B: monta o e-mail a partir do banco de modelos, sem IA
   const alt = responder
     ? modeloResponder({ original: clip(b.original), diretrizes: clip(b.diretrizes) })
     : modeloCriar({ destinatario: clip(b.destinatario), topicos: clip(b.topicos) });
@@ -93,7 +106,7 @@ async function tratar(req) {
   return Response.json({
     texto: alt.texto,
     aviso:
-      `A IA está indisponível no momento. Este e-mail foi montado automaticamente a partir de um ${alt.origem}, sem IA.` +
+      `A IA está indisponível no momento [DIAGNÓSTICO: ${erros.join(" | ")}]. Este e-mail foi montado automaticamente a partir de um ${alt.origem}, sem IA.` +
       (temLacunas(alt.texto) ? " Preencha os campos entre colchetes e revise antes de enviar." : " Revise antes de enviar."),
   });
 }
