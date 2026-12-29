@@ -6,16 +6,18 @@ export const maxDuration = 60;
 // Modelo principal + reservas (troque pelas variáveis de ambiente na Vercel, sem mexer no código)
 const MODELOS = [
   process.env.GEMINI_MODEL || "gemini-3.8-flash",
-  ...(process.env.GEMINI_FALLBACK_MODELS || "gemini-3.5-flash,gemini-3.5-flash-lite")
+  ...(process.env.GEMINI_FALLBACK_MODELS || "gemini-3.6-flash,gemini-3.5-flash-lite")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean),
 ];
 const MAX = 8000;
 const TRANSIENTES = [429, 500, 502, 503, 504];
+const PRAZO = 48000; // total para a IA (maxDuration = 60)
+const POR_TENTATIVA = 18000;
 const espera = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function chamar(modelo, prompt) {
+async function chamar(modelo, prompt, limite) {
   const r = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${modelo}:generateContent`,
     {
@@ -24,9 +26,9 @@ async function chamar(modelo, prompt) {
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
         contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.4 },
+        generationConfig: { thinkingConfig: { thinkingLevel: "low" } },
       }),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(limite),
     }
   );
   const data = await r.json().catch(() => ({}));
@@ -36,25 +38,33 @@ async function chamar(modelo, prompt) {
 // Devolve o texto gerado pela IA ou null se todos os modelos falharem
 async function consultar(prompt) {
   const inicio = Date.now();
-  for (const modelo of MODELOS) {
-    for (let tentativa = 0; tentativa < 2; tentativa++) {
-      if (Date.now() - inicio > 40000) return null; // margem para o limite da função
+  const descartados = new Set();
+
+  // alterna os modelos primeiro; só depois repete
+  for (let rodada = 0; rodada < 2; rodada++) {
+    for (const modelo of MODELOS) {
+      if (descartados.has(modelo)) continue;
+      const restante = PRAZO - (Date.now() - inicio);
+      if (restante < 3000) return null;
+
       try {
-        const { status, ok, data } = await chamar(modelo, prompt);
+        const { status, ok, data } = await chamar(modelo, prompt, Math.min(POR_TENTATIVA, restante));
         if (ok) {
           const texto = (data.candidates?.[0]?.content?.parts || [])
+            .filter((p) => !p.thought)
             .map((p) => p.text || "")
             .join("")
             .trim();
           if (texto) return texto;
-          break; // resposta vazia: próximo modelo
+          descartados.add(modelo);
+          continue;
         }
         console.error(`Gemini ${modelo} falhou (${status}):`, data?.error?.message);
-        if (!TRANSIENTES.includes(status)) break; // erro permanente: próximo modelo
+        if (!TRANSIENTES.includes(status)) descartados.add(modelo);
       } catch (e) {
         console.error(`Gemini ${modelo} erro de rede/tempo:`, e?.message || e);
       }
-      if (tentativa === 0) await espera(1500);
+      await espera(1000);
     }
   }
   return null;
